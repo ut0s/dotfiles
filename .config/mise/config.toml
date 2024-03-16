@@ -1,0 +1,427 @@
+# Global mise configuration
+# See https://mise.jdx.dev/configuration.html
+[tasks."g:commit"]
+description = "Analyze uncommitted changes with agy and create granular Conventional Commits"
+dir = "{{cwd}}"
+raw = true
+run = """
+#!/bin/bash
+set -euo pipefail
+
+if ! command -v agy >/dev/null 2>&1; then
+  echo "Error: agy command not found." >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 command not found." >&2
+  exit 1
+fi
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "Error: Not inside a git repository." >&2
+  exit 1
+fi
+
+if [ -z "$(git status --porcelain)" ]; then
+  echo "No uncommitted changes to commit."
+  exit 0
+fi
+
+PROMPT=$(cat <<'EOF'
+You are explicitly instructed to stage and commit all current uncommitted changes right now without asking for confirmation.
+
+Rules:
+1. Inspect `git status` and `git diff` (including staged, unstaged, and untracked files) to understand every change.
+2. Do NOT modify, edit, or delete any file contents. Only perform git staging and committing (`git reset`, `git add`, `git commit`).
+3. Group the changes into logical, cohesive, appropriately sized commits (for example, separating features, fixes, refactoring, tests/config, and documentation, or keeping tightly coupled implementation + tests together when appropriate).
+4. Keep `tckt.md` changes and package version changes separate from all other commits, and commit them in this order at the end:
+   a. First, commit all other logical groups.
+   b. Next, if `tckt.md` (case-insensitive, e.g., `tckt.md` or `Tckt.md`) has changes, commit it as a single, separate commit on its own.
+   c. Last (after `tckt.md`), if there are package version changes (e.g., version bumps or dependency/lockfile version updates in `package.json`, `pnpm-lock.yaml`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, etc.), commit them separately after all other commits including `tckt.md`. Use hunk staging if a manifest file mixes version changes with unrelated edits.
+5. If changes are already partially staged in a way that mixes unrelated topics, run `git reset` first (mixed reset, keeping working tree intact) and then stage each logical group cleanly.
+6. For each group, stage only the relevant files (or hunks if needed) and run `git commit` with an English Conventional Commit message (`<type>(<scope>): <description>` or `<type>: <description>`). Use standard types such as feat, fix, docs, refactor, test, chore, style, perf, ci, build.
+7. Skip lock/ephemeral files that should not be committed if any appear untracked (e.g., `.tckt.lock`), and mention if anything was intentionally left uncommitted.
+8. After all commits are created, verify with `git status` and print a concise summary of the created commits (`git log -n <count> --oneline`).
+EOF
+)
+
+echo "[commit] Starting agy..."
+agy --dangerously-skip-permissions --disable-slash-commands --output-format stream-json -p="$PROMPT" | python3 -u -c '
+import json
+import sys
+
+in_response = False
+printed_response = False
+exit_code = 0
+
+def end_response_line():
+    global in_response
+    if in_response:
+        print(flush=True)
+        in_response = False
+
+def format_tool_detail(tool_name, params):
+    if not isinstance(params, dict):
+        return ""
+    for key in ("CommandLine", "AbsolutePath", "Path", "TargetFile", "DirectoryPath", "SearchPath", "Query"):
+        val = params.get(key)
+        if isinstance(val, str) and val:
+            one_line = " ".join(val.splitlines()).strip()
+            if len(one_line) > 100:
+                one_line = one_line[:97] + "..."
+            return one_line
+    return ""
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    raw_line = line.strip()
+    if not raw_line:
+        continue
+    try:
+        data = json.loads(raw_line)
+    except json.JSONDecodeError:
+        end_response_line()
+        print(raw_line, flush=True)
+        continue
+
+    event = data.get("event")
+    if event == "init":
+        cwd = data.get("init", {}).get("cwd", "")
+        print(f"[commit] Analyzing changes in {cwd}...", flush=True)
+    elif event == "step_update":
+        su = data.get("step_update", {})
+        step_type = su.get("step_type")
+        state = su.get("state")
+
+        if step_type == "tool":
+            tool_name = su.get("tool_name") or su.get("tool_info", {}).get("name") or "tool"
+            if state == "ACTIVE":
+                end_response_line()
+                params = su.get("tool_info", {}).get("parameters", {})
+                detail = format_tool_detail(tool_name, params)
+                suffix = f" {detail}" if detail else ""
+                print(f"  -> [{tool_name}]{suffix}", flush=True)
+            elif state == "DONE":
+                dur = su.get("duration_seconds")
+                if dur is not None:
+                    print(f"     done ({dur:.1f}s)", flush=True)
+        elif step_type == "agent_response":
+            delta = su.get("text_delta", "")
+            if delta:
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                in_response = not delta.endswith(chr(10))
+                printed_response = True
+            if state == "DONE":
+                end_response_line()
+    elif event == "result":
+        end_response_line()
+        res = data.get("result", {})
+        status = res.get("status", "UNKNOWN")
+        dur = res.get("duration_seconds")
+        turns = res.get("num_turns")
+        if not printed_response and res.get("response"):
+            resp = res["response"]
+            print(resp, end="" if resp.endswith(chr(10)) else chr(10), flush=True)
+        meta = []
+        if dur is not None:
+            meta.append(f"{dur:.1f}s")
+        if turns is not None:
+            meta.append(f"{turns} turns")
+        joined = ", ".join(meta)
+        meta_str = f" ({joined})" if meta else ""
+        print(f"[commit] {status}{meta_str}", flush=True)
+        if status != "SUCCESS":
+            exit_code = 1
+
+sys.exit(exit_code)
+'
+"""
+
+[tasks."g:commit:push"]
+description = "Analyze uncommitted changes with agy, create granular Conventional Commits, and push the current branch"
+dir = "{{cwd}}"
+depends = ["g:commit"]
+raw = true
+run = """
+#!/bin/bash
+set -euo pipefail
+
+branch="$(git symbolic-ref --quiet --short HEAD || true)"
+if [ -z "$branch" ]; then
+  echo "Error: HEAD is detached; cannot determine branch to push." >&2
+  exit 1
+fi
+
+echo "[g:commit:push] Pushing branch '$branch'..."
+if git rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then
+  git push
+else
+  git push -u origin "$branch"
+fi
+"""
+
+[tasks."g:upgrade:minor"]
+description = "Upgrade packages up to minor/patch versions with agy"
+dir = "{{cwd}}"
+raw = true
+run = """
+#!/bin/bash
+set -euo pipefail
+
+if ! command -v agy >/dev/null 2>&1; then
+  echo "Error: agy command not found." >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 command not found." >&2
+  exit 1
+fi
+
+PROMPT="Update the packages in the current project up to minor and patch versions only. Do not perform major version updates."
+
+echo "[upgrade:minor] Starting agy..."
+agy --dangerously-skip-permissions --disable-slash-commands --output-format stream-json -p="$PROMPT" | python3 -u -c '
+import json
+import sys
+
+in_response = False
+printed_response = False
+exit_code = 0
+
+def end_response_line():
+    global in_response
+    if in_response:
+        print(flush=True)
+        in_response = False
+
+def format_tool_detail(tool_name, params):
+    if not isinstance(params, dict):
+        return ""
+    for key in ("CommandLine", "AbsolutePath", "Path", "TargetFile", "DirectoryPath", "SearchPath", "Query"):
+        val = params.get(key)
+        if isinstance(val, str) and val:
+            one_line = " ".join(val.splitlines()).strip()
+            if len(one_line) > 100:
+                one_line = one_line[:97] + "..."
+            return one_line
+    return ""
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    raw_line = line.strip()
+    if not raw_line:
+        continue
+    try:
+        data = json.loads(raw_line)
+    except json.JSONDecodeError:
+        end_response_line()
+        print(raw_line, flush=True)
+        continue
+
+    event = data.get("event")
+    if event == "init":
+        cwd = data.get("init", {}).get("cwd", "")
+        print(f"[upgrade:minor] Updating packages (minor) in {cwd}...", flush=True)
+    elif event == "step_update":
+        su = data.get("step_update", {})
+        step_type = su.get("step_type")
+        state = su.get("state")
+
+        if step_type == "tool":
+            tool_name = su.get("tool_name") or su.get("tool_info", {}).get("name") or "tool"
+            if state == "ACTIVE":
+                end_response_line()
+                params = su.get("tool_info", {}).get("parameters", {})
+                detail = format_tool_detail(tool_name, params)
+                suffix = f" {detail}" if detail else ""
+                print(f"  -> [{tool_name}]{suffix}", flush=True)
+            elif state == "DONE":
+                dur = su.get("duration_seconds")
+                if dur is not None:
+                    print(f"     done ({dur:.1f}s)", flush=True)
+        elif step_type == "agent_response":
+            delta = su.get("text_delta", "")
+            if delta:
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                in_response = not delta.endswith(chr(10))
+                printed_response = True
+            if state == "DONE":
+                end_response_line()
+    elif event == "result":
+        end_response_line()
+        res = data.get("result", {})
+        status = res.get("status", "UNKNOWN")
+        dur = res.get("duration_seconds")
+        turns = res.get("num_turns")
+        if not printed_response and res.get("response"):
+            resp = res["response"]
+            print(resp, end="" if resp.endswith(chr(10)) else chr(10), flush=True)
+        meta = []
+        if dur is not None:
+            meta.append(f"{dur:.1f}s")
+        if turns is not None:
+            meta.append(f"{turns} turns")
+        joined = ", ".join(meta)
+        meta_str = f" ({joined})" if meta else ""
+        print(f"[upgrade:minor] {status}{meta_str}", flush=True)
+        if status != "SUCCESS":
+            exit_code = 1
+
+sys.exit(exit_code)
+'
+"""
+
+[tasks."g:upgrade:major"]
+description = "Upgrade packages including major versions with agy"
+dir = "{{cwd}}"
+raw = true
+run = """
+#!/bin/bash
+set -euo pipefail
+
+if ! command -v agy >/dev/null 2>&1; then
+  echo "Error: agy command not found." >&2
+  exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 command not found." >&2
+  exit 1
+fi
+
+PROMPT="Update the packages in the current project including major versions."
+
+echo "[upgrade:major] Starting agy..."
+agy --dangerously-skip-permissions --disable-slash-commands --output-format stream-json -p="$PROMPT" | python3 -u -c '
+import json
+import sys
+
+in_response = False
+printed_response = False
+exit_code = 0
+
+def end_response_line():
+    global in_response
+    if in_response:
+        print(flush=True)
+        in_response = False
+
+def format_tool_detail(tool_name, params):
+    if not isinstance(params, dict):
+        return ""
+    for key in ("CommandLine", "AbsolutePath", "Path", "TargetFile", "DirectoryPath", "SearchPath", "Query"):
+        val = params.get(key)
+        if isinstance(val, str) and val:
+            one_line = " ".join(val.splitlines()).strip()
+            if len(one_line) > 100:
+                one_line = one_line[:97] + "..."
+            return one_line
+    return ""
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    raw_line = line.strip()
+    if not raw_line:
+        continue
+    try:
+        data = json.loads(raw_line)
+    except json.JSONDecodeError:
+        end_response_line()
+        print(raw_line, flush=True)
+        continue
+
+    event = data.get("event")
+    if event == "init":
+        cwd = data.get("init", {}).get("cwd", "")
+        print(f"[upgrade:major] Updating packages (major) in {cwd}...", flush=True)
+    elif event == "step_update":
+        su = data.get("step_update", {})
+        step_type = su.get("step_type")
+        state = su.get("state")
+
+        if step_type == "tool":
+            tool_name = su.get("tool_name") or su.get("tool_info", {}).get("name") or "tool"
+            if state == "ACTIVE":
+                end_response_line()
+                params = su.get("tool_info", {}).get("parameters", {})
+                detail = format_tool_detail(tool_name, params)
+                suffix = f" {detail}" if detail else ""
+                print(f"  -> [{tool_name}]{suffix}", flush=True)
+            elif state == "DONE":
+                dur = su.get("duration_seconds")
+                if dur is not None:
+                    print(f"     done ({dur:.1f}s)", flush=True)
+        elif step_type == "agent_response":
+            delta = su.get("text_delta", "")
+            if delta:
+                sys.stdout.write(delta)
+                sys.stdout.flush()
+                in_response = not delta.endswith(chr(10))
+                printed_response = True
+            if state == "DONE":
+                end_response_line()
+    elif event == "result":
+        end_response_line()
+        res = data.get("result", {})
+        status = res.get("status", "UNKNOWN")
+        dur = res.get("duration_seconds")
+        turns = res.get("num_turns")
+        if not printed_response and res.get("response"):
+            resp = res["response"]
+            print(resp, end="" if resp.endswith(chr(10)) else chr(10), flush=True)
+        meta = []
+        if dur is not None:
+            meta.append(f"{dur:.1f}s")
+        if turns is not None:
+            meta.append(f"{turns} turns")
+        joined = ", ".join(meta)
+        meta_str = f" ({joined})" if meta else ""
+        print(f"[upgrade:major] {status}{meta_str}", flush=True)
+        if status != "SUCCESS":
+            exit_code = 1
+
+sys.exit(exit_code)
+'
+"""
+
+[tasks."g:rex:save"]
+description = "Save or update the current Rex tab's pane layout"
+run = 'python3 "$HOME/.config/rex/layout.py" save'
+
+[tasks."g:rex:open"]
+description = "Open a saved Rex pane layout as a new tab in the current session"
+raw = true
+run = 'python3 "$HOME/.config/rex/layout.py" open'
+
+[tasks."g:rex:delete"]
+description = "Delete a saved Rex pane layout"
+raw = true
+run = 'python3 "$HOME/.config/rex/layout.py" delete'
+
+[tasks."g:rex:session:save"]
+description = "Save or update the entire current Rex session (all tabs and panes)"
+run = 'python3 "$HOME/.config/rex/layout.py" save-session'
+
+[tasks."g:rex:session:open"]
+description = "Open a saved Rex session as a new session"
+raw = true
+run = 'python3 "$HOME/.config/rex/layout.py" open-session'
+
+[tasks."g:rex:session:delete"]
+description = "Delete a saved Rex session"
+raw = true
+run = 'python3 "$HOME/.config/rex/layout.py" delete-session'
+
+[tasks."g:rex:sync"]
+description = "Sync saved-layout prefixes on tabs in the current Rex session"
+run = 'python3 "$HOME/.config/rex/layout.py" sync'
